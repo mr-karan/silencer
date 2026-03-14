@@ -1,16 +1,20 @@
 # Variables
 IMAGE_NAME := silencer
-VERSION := 0.1.4
+VERSION := 0.2.0
 DOCKER_REPO := mrkaran
 
 # Local Development
 .PHONY: install
 install:
-	pip install -r requirements.txt
+	uv sync
 
 .PHONY: run
 run:
-	python main.py
+	uv run python main.py
+
+.PHONY: test
+test:
+	uv run pytest test_main.py -v
 
 # Docker Commands
 .PHONY: docker-build
@@ -21,7 +25,7 @@ docker-build:
 .PHONY: docker-run
 docker-run:
 	docker run -p 7788:7788 \
-		-e MATTERMOST_TOKEN=${MATTERMOST_TOKEN} \
+		-e MATTERMOST_TOKENS=${MATTERMOST_TOKENS} \
 		-e ALERTMANAGER_URL=${ALERTMANAGER_URL} \
 		$(IMAGE_NAME):latest
 
