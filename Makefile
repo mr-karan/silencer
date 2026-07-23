@@ -25,8 +25,12 @@ docker-build:
 .PHONY: docker-run
 docker-run:
 	docker run -p 7788:7788 \
-		-e MATTERMOST_TOKENS=${MATTERMOST_TOKENS} \
-		-e ALERTMANAGER_URL=${ALERTMANAGER_URL} \
+		-e MATTERMOST_TOKENS \
+		-e MATTERMOST_WEBHOOK_TOKENS \
+		-e ALERTMANAGER_URL \
+		-e MATTERMOST_URL \
+		-e MATTERMOST_BOT_TOKEN \
+		-e ALLOWED_USERS \
 		$(IMAGE_NAME):latest
 
 # Docker Publishing

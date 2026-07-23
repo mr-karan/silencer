@@ -4,6 +4,7 @@ from datetime import timedelta, datetime, timezone
 from unittest.mock import patch
 import json as json_mod
 import os
+from pathlib import Path
 
 import httpx
 import pytest
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 
 # Set env vars before importing the app so Config picks them up.
 os.environ.setdefault("MATTERMOST_TOKENS", "test-token-1,test-token-2")
+os.environ.setdefault("MATTERMOST_WEBHOOK_TOKENS", "webhook-token-1,webhook-token-2")
 os.environ.setdefault("ALERTMANAGER_URL", "http://alertmanager:9093")
 os.environ.setdefault("MATTERMOST_URL", "http://mattermost:8065")
 os.environ.setdefault("MATTERMOST_BOT_TOKEN", "bot-token-123")
@@ -49,7 +51,7 @@ VALID_SLASH_FORM = {
 }
 
 VALID_WEBHOOK_FORM = {
-    "token": "test-token-1",
+    "token": "webhook-token-1",
     "team_id": "t1",
     "team_domain": "testteam",
     "channel_id": "c1",
@@ -401,13 +403,39 @@ class TestSilenceMatchesLabels:
         assert _silence_matches_labels(silence, {"severity": "warning"})
         # severity=info matches, so negative matcher is NOT satisfied.
         assert not _silence_matches_labels(silence, {"severity": "info"})
+        # Preserve Alertmanager's exact negative-matcher semantics for a missing label.
+        assert _silence_matches_labels(silence, {})
 
-    def test_regex_matcher_skipped(self):
-        """Regex matchers are skipped (not evaluated), so they don't cause failures."""
+    def test_positive_regex_matcher_uses_full_match(self):
         silence = {"matchers": [
             {"name": "alertname", "value": "High.*", "isRegex": True, "isEqual": True},
         ]}
         assert _silence_matches_labels(silence, {"alertname": "HighCPU"})
+        assert not _silence_matches_labels(silence, {"alertname": "VeryHighCPU"})
+
+    def test_negative_regex_matcher(self):
+        silence = {"matchers": [
+            {"name": "severity", "value": "info|debug", "isRegex": True, "isEqual": False},
+        ]}
+        assert _silence_matches_labels(silence, {"severity": "warning"})
+        assert not _silence_matches_labels(silence, {"severity": "info"})
+        # Alertmanager evaluates a missing label as the empty string.
+        assert _silence_matches_labels(silence, {})
+
+    def test_regex_matcher_uses_re2_syntax(self):
+        silence = {"matchers": [
+            {"name": "instance", "value": "[[:digit:]]+", "isRegex": True, "isEqual": True},
+        ]}
+        assert _silence_matches_labels(silence, {"instance": "123"})
+        assert not _silence_matches_labels(silence, {"instance": "host-123"})
+
+    def test_malformed_or_invalid_regex_matcher_fails_closed(self):
+        invalid_regex = {"matchers": [
+            {"name": "alertname", "value": "[", "isRegex": True, "isEqual": True},
+        ]}
+        missing_matcher_data = {"matchers": [{"name": "alertname"}]}
+        assert not _silence_matches_labels(invalid_regex, {"alertname": "HighCPU"})
+        assert not _silence_matches_labels(missing_matcher_data, {"alertname": "HighCPU"})
 
 
 # ===========================================================================
@@ -492,9 +520,22 @@ class TestExtractLabelsFromPost:
     def test_legacy_alertmatter_attachment_parsing(self):
         """Older alertmatter posts without alert_data should fall back to Markdown parsing."""
         labels = extract_labels_from_post(ALERTMATTER_POST_LEGACY)
-        assert labels["alertname"] == "HostDiskFull"
-        assert labels["instance"] == "disk-server-01"
-        assert labels["severity"] == "critical"
+        assert labels == {
+            "alertname": "HostDiskFull",
+            "instance": "disk-server-01",
+            "severity": "critical",
+        }
+
+    def test_legacy_titled_field_is_not_used_as_labels(self):
+        post = {
+            "props": {
+                "attachments": [{"fields": [
+                    {"title": "Details", "value": "**Alertname:** Ignored"},
+                    {"title": "", "value": "**Alertname:** Included"},
+                ]}],
+            },
+        }
+        assert extract_labels_from_post(post) == {"alertname": "Included"}
 
     def test_from_message_text_fallback(self):
         """If no props at all, parse the message text."""
@@ -797,6 +838,63 @@ class TestWebhookAuth:
             config.MATTERMOST_URL = orig_url
             config.MATTERMOST_BOT_TOKEN = orig_token
 
+    def test_slash_and_webhook_tokens_are_scoped(self):
+        assert post_silence("help", token="webhook-token-1").status_code == 401
+        assert post_webhook("@silencer help", token="test-token-1").status_code == 401
+
+    def test_no_webhook_tokens_configured(self):
+        original = config.MATTERMOST_WEBHOOK_TOKENS
+        config.MATTERMOST_WEBHOOK_TOKENS = []
+        try:
+            assert post_webhook("@silencer help").status_code == 500
+        finally:
+            config.MATTERMOST_WEBHOOK_TOKENS = original
+
+    def test_json_payload_is_accepted(self):
+        original_url = config.MATTERMOST_URL
+        original_token = config.MATTERMOST_BOT_TOKEN
+        config.MATTERMOST_URL = ""
+        config.MATTERMOST_BOT_TOKEN = ""
+        try:
+            response = client.post(
+                "/webhook", json={**VALID_WEBHOOK_FORM, "text": "@silencer help"}
+            )
+            assert response.status_code == 200
+            assert "not configured" in response.json()["text"].lower()
+        finally:
+            config.MATTERMOST_URL = original_url
+            config.MATTERMOST_BOT_TOKEN = original_token
+
+    def test_malformed_webhook_payload_returns_422(self):
+        response = client.post("/webhook", json={"token": "webhook-token-1"})
+        assert response.status_code == 422
+
+    def test_malformed_webhook_json_returns_422(self):
+        response = client.post(
+            "/webhook", content=b"{not JSON", headers={"content-type": "application/json"}
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.parametrize("payload", [[], "not an object", 1])
+    def test_non_object_json_webhook_payload_returns_422(self, payload):
+        response = client.post("/webhook", json=payload)
+        assert response.status_code == 422
+
+
+class TestMakefile:
+    def test_docker_run_forwards_environment_without_expansion(self):
+        makefile = Path("Makefile").read_text()
+        for variable in (
+            "MATTERMOST_TOKENS",
+            "MATTERMOST_WEBHOOK_TOKENS",
+            "ALERTMANAGER_URL",
+            "MATTERMOST_URL",
+            "MATTERMOST_BOT_TOKEN",
+            "ALLOWED_USERS",
+        ):
+            assert f"-e {variable} \\" in makefile
+            assert f"-e {variable}=${{{variable}}}" not in makefile
+
 
 # ===========================================================================
 # Webhook: Bot silence (with mocked Mattermost + Alertmanager)
@@ -977,32 +1075,27 @@ class TestBotCancel:
         assert "no-match-1" not in reply_body["message"]
 
     @respx.mock
-    def test_cancel_all(self, respx_mock):
-        """@silencer cancel all – should cancel ALL active silences."""
+    def test_cancel_all_is_refused_without_alertmanager_calls(self, respx_mock):
         respx_mock.get("http://mattermost:8065/api/v4/posts/reply-post-id").mock(
             return_value=httpx.Response(200, json=REPLY_POST)
         )
         respx_mock.get("http://mattermost:8065/api/v4/posts/alert-post-id").mock(
             return_value=httpx.Response(200, json=ALERTMATTER_POST_WITH_PROPS)
         )
-        respx_mock.get("http://alertmanager:9093/api/v2/silences").mock(
-            return_value=httpx.Response(200, json=[
-                {"id": "s1", "matchers": [{"name": "a", "value": "b", "isRegex": False, "isEqual": True}],
-                 "status": {"state": "active"}, "createdBy": "bot", "comment": "t", "endsAt": "2099-01-01T00:00:00Z"},
-                {"id": "s2", "matchers": [{"name": "c", "value": "d", "isRegex": False, "isEqual": True}],
-                 "status": {"state": "active"}, "createdBy": "bot", "comment": "t", "endsAt": "2099-01-01T00:00:00Z"},
-            ])
+        list_route = respx_mock.get("http://alertmanager:9093/api/v2/silences").mock(
+            return_value=httpx.Response(200, json=[])
         )
-        respx_mock.delete("http://alertmanager:9093/api/v2/silence/s1").mock(return_value=httpx.Response(200))
-        respx_mock.delete("http://alertmanager:9093/api/v2/silence/s2").mock(return_value=httpx.Response(200))
         mm_reply = respx_mock.post("http://mattermost:8065/api/v4/posts").mock(
             return_value=httpx.Response(201, json={"id": "r1"})
         )
 
         post_webhook("@silencer cancel all")
 
+        assert not list_route.called
         reply_body = json_mod.loads(mm_reply.calls[0].request.content)
-        assert "Cancelled 2 silence(s)" in reply_body["message"]
+        assert "not supported" in reply_body["message"]
+        assert "/silence list" in reply_body["message"]
+        assert "/silence cancel <id>" in reply_body["message"]
 
 
 # ===========================================================================

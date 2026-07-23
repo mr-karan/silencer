@@ -12,7 +12,8 @@ from fastapi import FastAPI, Request, HTTPException
 import uvicorn
 from typing import Optional
 import re
-from pydantic import BaseModel
+import re2
+from pydantic import BaseModel, ValidationError
 import logging
 import os
 
@@ -45,7 +46,6 @@ SLASH_HELP_TEXT = """\
 | `@silencer silence 2h` | Silence the alert using labels from the parent message |
 | `@silencer silence alertname=HighCPU 2h` | Silence with specific matchers only |
 | `@silencer cancel` | Cancel silences matching this alert |
-| `@silencer cancel all` | Cancel ALL active silences |
 | `@silencer status` | Check if this alert is silenced |
 | `@silencer help` | Show help |
 
@@ -69,7 +69,6 @@ BOT_HELP_TEXT = """\
 | `@silencer silence 2h fixing it` | Silence with a comment |
 | `@silencer silence alertname=HighCPU 2h` | Silence with specific matchers only |
 | `@silencer cancel` | Cancel silences matching this alert's labels |
-| `@silencer cancel all` | Cancel ALL active silences |
 | `@silencer status` | Check if this alert is currently silenced |
 | `@silencer help` | Show this help |
 
@@ -89,6 +88,11 @@ class Config:
     MATTERMOST_TOKENS: list[str] = field(default_factory=lambda: [
         token.strip()
         for token in os.environ.get('MATTERMOST_TOKENS', '').split(',')
+        if token.strip()
+    ])
+    MATTERMOST_WEBHOOK_TOKENS: list[str] = field(default_factory=lambda: [
+        token.strip()
+        for token in os.environ.get('MATTERMOST_WEBHOOK_TOKENS', '').split(',')
         if token.strip()
     ])
     ALERTMANAGER_URL: str = os.environ.get('ALERTMANAGER_URL', 'http://alertmanager:9093')
@@ -379,20 +383,34 @@ async def am_list_silences() -> list[dict]:
 
 
 def _silence_matches_labels(silence: dict, labels: dict[str, str]) -> bool:
-    """Check if a silence's matchers are a subset of the given labels."""
-    for m in silence.get("matchers", []):
-        if m.get("isRegex"):
-            continue  # Can't match regex matchers against labels simply.
-        name = m.get("name", "")
-        value = m.get("value", "")
-        is_equal = m.get("isEqual", True)
-        if is_equal:
-            if labels.get(name) != value:
+    """Check whether every silence matcher matches the supplied labels."""
+    matchers = silence.get("matchers")
+    if not isinstance(matchers, list):
+        return False
+
+    for matcher in matchers:
+        if not isinstance(matcher, dict):
+            return False
+        name = matcher.get("name")
+        value = matcher.get("value")
+        is_regex = matcher.get("isRegex")
+        is_equal = matcher.get("isEqual")
+        if not isinstance(name, str) or not isinstance(value, str):
+            return False
+        if not isinstance(is_regex, bool) or not isinstance(is_equal, bool):
+            return False
+        label_value = labels.get(name, "")
+        if not isinstance(label_value, str):
+            return False
+        if is_regex:
+            try:
+                matches = re2.fullmatch(value, label_value) is not None
+            except re2.error:
                 return False
-        else:
-            # Negative matcher: label should NOT equal value.
-            if labels.get(name) == value:
+            if matches != is_equal:
                 return False
+        elif (label_value == value) != is_equal:
+            return False
     return True
 
 
@@ -481,6 +499,8 @@ def extract_labels_from_post(post: dict) -> dict[str, str]:
     for att in attachments:
         fields = att.get("fields") or []
         for fld in fields:
+            if fld.get("title", "").strip():
+                continue
             fld_value = fld.get("value", "")
             if fld_value:
                 labels.update(extract_labels_from_text(fld_value))
@@ -667,27 +687,25 @@ async def bot_silence(args: list[str], username: str, channel_id: str, root_id: 
 
 
 async def bot_cancel(args: list[str], username: str, channel_id: str, root_id: str, parent_labels: dict[str, str]) -> str:
-    """Handle: @silencer cancel [all]
-
-    - @silencer cancel     -> cancel silences matching this alert's labels
-    - @silencer cancel all -> cancel ALL active silences
-    """
-    cancel_all = args and args[0].lower() == "all"
+    """Handle: @silencer cancel for silences matching the parent alert."""
+    if args and args[0].lower() == "all":
+        return (
+            "**Error:** `@silencer cancel all` is not supported.\n"
+            "Use `/silence list` to find a silence ID, then `/silence cancel <id>` "
+            "to cancel it."
+        )
 
     silences = await am_list_silences()
     if not silences:
         return "No active silences found."
 
-    if cancel_all:
-        targets = silences
-    else:
-        if not parent_labels:
-            return (
-                "**Error:** Could not extract alert labels from the parent message.\n"
-                "Use `@silencer cancel all` to cancel all active silences, or use "
-                "`/silence cancel <id>` with a specific silence ID."
-            )
-        targets = [s for s in silences if _silence_matches_labels(s, parent_labels)]
+    if not parent_labels:
+        return (
+            "**Error:** Could not extract alert labels from the parent message.\n"
+            "Use `/silence list` to find a silence ID, then `/silence cancel <id>` "
+            "to cancel it."
+        )
+    targets = [s for s in silences if _silence_matches_labels(s, parent_labels)]
 
     if not targets:
         return "No matching silences found for this alert's labels."
@@ -825,16 +843,20 @@ async def handle_silence_command(request: Request):
 @app.post("/webhook")
 async def handle_outgoing_webhook(request: Request):
     """Outgoing webhook endpoint for @silencer bot mentions."""
-    form_data = await request.form()
-    payload = OutgoingWebhookPayload(**form_data)
+    try:
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
+        payload_data = await request.json() if content_type == "application/json" else await request.form()
+        payload = OutgoingWebhookPayload(**payload_data)
+    except (TypeError, ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid outgoing webhook payload") from exc
 
     # Verify token.
-    if not config.MATTERMOST_TOKENS:
-        logger.error("No Mattermost tokens configured")
-        raise HTTPException(status_code=500, detail="No Mattermost tokens configured")
-    if payload.token not in config.MATTERMOST_TOKENS:
+    if not config.MATTERMOST_WEBHOOK_TOKENS:
+        logger.error("No Mattermost webhook tokens configured")
+        raise HTTPException(status_code=500, detail="No Mattermost webhook tokens configured")
+    if payload.token not in config.MATTERMOST_WEBHOOK_TOKENS:
         logger.warning(f"Invalid webhook token from user: {payload.user_name}")
-        raise HTTPException(status_code=401, detail="Invalid token")
+        raise HTTPException(status_code=401, detail="Invalid webhook token")
 
     if not config.bot_enabled:
         return _comment(

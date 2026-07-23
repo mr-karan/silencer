@@ -28,7 +28,8 @@ services:
     ports:
       - 7788:7788
     environment:
-      - MATTERMOST_TOKENS=slash-cmd-token,outgoing-webhook-token
+      - MATTERMOST_TOKENS=slash-cmd-token
+      - MATTERMOST_WEBHOOK_TOKENS=outgoing-webhook-token
       - ALERTMANAGER_URL=https://username:password@alertmanager-url
       - MATTERMOST_URL=https://mattermost.example.com
       - MATTERMOST_BOT_TOKEN=your-bot-token
@@ -40,7 +41,8 @@ services:
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `MATTERMOST_TOKENS` | Yes | – | Comma-separated tokens (slash command + outgoing webhook) |
+| `MATTERMOST_TOKENS` | For slash commands | – | Comma-separated slash-command tokens |
+| `MATTERMOST_WEBHOOK_TOKENS` | For bot mode | – | Comma-separated outgoing-webhook tokens |
 | `ALERTMANAGER_URL` | Yes | `http://alertmanager:9093` | Alertmanager API endpoint |
 | `MATTERMOST_URL` | For bot mode | – | Mattermost server URL (e.g. `https://mattermost.example.com`) |
 | `MATTERMOST_BOT_TOKEN` | For bot mode | – | Bot account access token |
@@ -65,6 +67,7 @@ Copy the token into `MATTERMOST_TOKENS`.
 1. In Mattermost, go to **Integrations > Bot Accounts > Add Bot Account**
 2. Give it the username `silencer` and copy the access token into `MATTERMOST_BOT_TOKEN`
 3. Set `MATTERMOST_URL` to your Mattermost server URL
+4. Add the bot to every alert channel. It must be allowed to read posts and create thread replies there.
 
 ### 3. Outgoing webhook (triggers the bot)
 
@@ -72,7 +75,7 @@ Copy the token into `MATTERMOST_TOKENS`.
 2. Set **Trigger Word:** `@silencer`
 3. Set **Callback URL:** `http://silencer:7788/webhook`
 4. Set **Channel:** your alerts channel (or leave blank for all public channels)
-5. Copy the token and add it to `MATTERMOST_TOKENS`
+5. Copy the token and add it to `MATTERMOST_WEBHOOK_TOKENS`
 
 ### 4. alertmatter (recommended)
 
@@ -99,7 +102,6 @@ Silencer also works with older alertmatter versions by parsing the Markdown-form
 | `@silencer silence 2h investigating it` | Silence with a comment |
 | `@silencer silence alertname=HighCPU 2h` | Silence with specific matchers only |
 | `@silencer cancel` | Cancel silences matching this alert |
-| `@silencer cancel all` | Cancel ALL active silences |
 | `@silencer status` | Check if this alert is currently silenced |
 | `@silencer help` | Show help |
 
@@ -129,7 +131,6 @@ Single or compound: `30m`, `2h`, `1d`, `1w`, `1h30m`, `1d12h`
 @silencer silence 2h
 @silencer silence alertname=HighCPU 2h fixing it
 @silencer cancel
-@silencer cancel all
 @silencer status
 ```
 
