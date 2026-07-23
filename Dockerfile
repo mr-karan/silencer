@@ -1,12 +1,14 @@
 FROM python:3.12-slim
 
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
 
 COPY main.py .
 
-EXPOSE 8080
+EXPOSE 7788
 
-CMD ["python", "main.py"]
+CMD ["uv", "run", "--no-dev", "python", "main.py"]
